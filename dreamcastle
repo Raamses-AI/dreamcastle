@@ -1,0 +1,744 @@
+#!/usr/bin/env python3
+"""
+dreamcastle — memory consolidation ("dreaming") for AI coding agents.
+
+Like sleep, an agent periodically enters a dream phase: it re-reads its own
+session history, keeps what matters, discards noise, consolidates memory into
+durable notes with provenance, and trims stale context from old sessions.
+
+Design rules:
+  * Append-only everywhere. dreamcastle never deletes or rewrites history.
+    Session trimming works by appending `context_edit` entries (pi format),
+    which the harness honors when rebuilding model context.
+  * Every memory carries provenance (source session) and a confidence tag
+    (verified / asserted / uncertain) to reduce hallucination drift.
+  * The agent does the thinking. dreamcastle prepares digests and applies
+    decisions; consolidation itself is done by the agent reading digests.
+
+Zero dependencies: Python 3 stdlib only.
+"""
+
+import argparse
+import json
+import os
+import re
+import secrets
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+DEFAULT_STORE = Path(os.environ.get("DREAMCASTLE_STORE", Path.home() / ".dreamcastle"))
+DEFAULT_SESSION_DIR = Path(
+    os.environ.get(
+        "PI_CODING_AGENT_SESSION_DIR",
+        Path.home() / ".pi" / "agent" / "sessions",
+    )
+)
+CONFIG_NAME = "config.json"
+
+CONFIDENCES = ("verified", "asserted", "uncertain")
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def now_slug() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+
+def die(msg: str, code: int = 1):
+    print(f"dreamcastle: error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def warn(msg: str):
+    print(f"dreamcastle: warning: {msg}", file=sys.stderr)
+
+
+def store_path(args) -> Path:
+    return Path(getattr(args, "store", None) or DEFAULT_STORE)
+
+
+def session_dir_for(args) -> Path:
+    cfg = load_config(args)
+    d = getattr(args, "session_dir", None) or cfg.get("sessionDir") or DEFAULT_SESSION_DIR
+    return Path(d)
+
+
+def load_config(args) -> dict:
+    p = store_path(args) / CONFIG_NAME
+    if p.exists():
+        try:
+            return json.loads(p.read_text())
+        except json.JSONDecodeError:
+            warn(f"config {p} unreadable; using defaults")
+    return {}
+
+
+def save_config(args, cfg: dict):
+    p = store_path(args) / CONFIG_NAME
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(cfg, indent=2) + "\n")
+
+
+def ensure_store(args):
+    s = store_path(args)
+    if not (s / CONFIG_NAME).exists():
+        die(f"no dreamcastle store at {s} — run `dreamcastle init` first")
+    return s
+
+
+def slugify(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return s or "untitled"
+
+
+def block_text(content) -> str:
+    """Extract plain text from message content (string or block list)."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for b in content:
+            if isinstance(b, dict):
+                t = b.get("text")
+                if isinstance(t, str):
+                    parts.append(t)
+        return "\n".join(parts)
+    return str(content)
+
+
+def truncate(text: str, limit: int) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... [truncated, {len(text)} chars total]"
+
+
+# --------------------------------------------------------------------------
+# session parsing (pi JSONL tree format)
+# --------------------------------------------------------------------------
+
+def parse_session(path: Path) -> dict:
+    """Parse a pi session file. Returns header, entries, leaf id, active branch."""
+    header = {}
+    entries = []
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for lineno, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                warn(f"{path.name}:{lineno}: skipping malformed JSON line")
+                continue
+            if e.get("type") == "session" and not header:
+                header = e
+            else:
+                entries.append(e)
+
+    by_id = {e["id"]: e for e in entries if isinstance(e.get("id"), str)}
+    children = {}
+    for e in entries:
+        p = e.get("parentId")
+        if isinstance(p, str):
+            children.setdefault(p, []).append(e.get("id"))
+
+    id_entries = [e for e in entries if isinstance(e.get("id"), str)]
+    if id_entries:
+        leaves = [e["id"] for e in id_entries if e["id"] not in children]
+        if not leaves:  # pathological cycle: fall back to last entry with an id
+            leaves = [id_entries[-1]["id"]]
+        leaf_id = max(leaves, key=lambda i: by_id[i].get("timestamp", ""))
+        branch = []
+        cur, seen = leaf_id, set()
+        while isinstance(cur, str) and cur in by_id and cur not in seen:
+            seen.add(cur)
+            branch.append(by_id[cur])
+            cur = by_id[cur].get("parentId")
+        branch.reverse()
+    else:
+        # legacy linear file (v1, no ids): treat file order as the branch
+        leaf_id = entries[-1].get("id") if entries else None
+        branch = entries
+
+    return {
+        "path": path,
+        "header": header,
+        "entries": entries,
+        "by_id": by_id,
+        "leaf_id": leaf_id,
+        "branch": branch,
+    }
+
+
+def session_id(sess: dict) -> str:
+    return sess["header"].get("id") or sess["path"].stem
+
+
+def session_name(sess: dict) -> str:
+    for e in sess["entries"]:
+        if e.get("type") == "session_info" and e.get("name"):
+            return e["name"]
+    return ""
+
+
+def find_sessions(session_dir: Path):
+    if not session_dir.is_dir():
+        return []
+    return sorted(session_dir.glob("*/*.jsonl")) + sorted(session_dir.glob("*.jsonl"))
+
+
+def resolve_session(args, ref: str) -> Path:
+    """Accept a file path, session id, or filename substring."""
+    p = Path(ref)
+    if p.exists():
+        return p
+    sd = session_dir_for(args)
+    matches = []
+    for f in find_sessions(sd):
+        if ref in f.stem or ref in f.name:
+            matches.append(f)
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        # also try header ids
+        for f in find_sessions(sd):
+            try:
+                with f.open() as fh:
+                    first = json.loads(fh.readline())
+                if first.get("id") == ref:
+                    return f
+            except Exception:
+                continue
+    die(f"cannot resolve session reference '{ref}' ({len(matches)} matches)")
+
+
+def file_age_note(path: Path) -> str:
+    try:
+        age = datetime.now() - datetime.fromtimestamp(path.stat().st_mtime)
+        if age.total_seconds() < 120:
+            return " (modified <2min ago — session may be LIVE; prefer finished sessions)"
+    except OSError:
+        pass
+    return ""
+
+
+def session_stats(sess: dict) -> dict:
+    branch = sess["branch"]
+    roles = {}
+    tool_calls = {}
+    files_touched = {}
+    compactions = []
+    chars = 0
+    first_ts = last_ts = None
+    for e in branch:
+        ts = e.get("timestamp")
+        if ts:
+            first_ts = first_ts or ts
+            last_ts = ts
+        if e.get("type") == "compaction":
+            compactions.append(e.get("summary", ""))
+        if e.get("type") != "message":
+            continue
+        msg = e.get("message", {})
+        role = msg.get("role", "?")
+        roles[role] = roles.get(role, 0) + 1
+        text = block_text(msg.get("content"))
+        chars += len(text)
+        content = msg.get("content")
+        if role == "assistant" and isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "toolCall":
+                    name = b.get("name", "?")
+                    tool_calls[name] = tool_calls.get(name, 0) + 1
+                    args = b.get("arguments") or {}
+                    if isinstance(args, dict) and isinstance(args.get("path"), str):
+                        files_touched[args["path"]] = files_touched.get(args["path"], 0) + 1
+    return {
+        "entries": len(branch),
+        "roles": roles,
+        "messages": sum(roles.values()),
+        "est_tokens": chars // 4,
+        "chars": chars,
+        "tool_calls": tool_calls,
+        "files_touched": files_touched,
+        "compactions": compactions,
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+    }
+
+
+# --------------------------------------------------------------------------
+# commands
+# --------------------------------------------------------------------------
+
+def cmd_init(args):
+    s = store_path(args)
+    cfg_path = s / CONFIG_NAME
+    if cfg_path.exists() and not args.force:
+        print(f"store already initialized at {s} (use --force to rewrite config)")
+        return
+    for sub in ("memories", "sessions", "logs"):
+        (s / sub).mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "version": 1,
+        "createdAt": now_iso(),
+        "dreamcastleVersion": VERSION,
+        "sessionDir": str(session_dir_for(args)),
+        "trimDefaults": {"keepRecent": 10, "minChars": 1200},
+    }
+    save_config(args, cfg)
+    print(f"initialized dreamcastle store at {s}")
+    print(f"  session source: {cfg['sessionDir']}")
+    print("next: run `dreamcastle scan` to see candidate sessions, then read AGENTS.md")
+
+
+def cmd_scan(args):
+    ensure_store(args)
+    sd = session_dir_for(args)
+    files = find_sessions(sd)
+    if not files:
+        print(f"no sessions found under {sd}")
+        return
+    store = store_path(args)
+    rows = []
+    for f in files:
+        try:
+            sess = parse_session(f)
+        except Exception as ex:
+            warn(f"{f}: unreadable ({ex})")
+            continue
+        sid = session_id(sess)
+        st = session_stats(sess)
+        dreamed = (store / "sessions" / sid / "dream.json").exists()
+        rows.append((f, sess, sid, st, dreamed))
+
+    if args.json:
+        out = []
+        for f, sess, sid, st, dreamed in rows:
+            out.append({
+                "id": sid, "path": str(f), "name": session_name(sess),
+                "cwd": sess["header"].get("cwd"), "created": sess["header"].get("timestamp"),
+                "lastActivity": st["last_ts"], "messages": st["messages"],
+                "estTokens": st["est_tokens"], "dreamed": dreamed,
+            })
+        print(json.dumps(out, indent=2))
+        return
+
+    print(f"{'SESSION':<38} {'AGE':>6} {'MSGS':>6} {'~TOK':>7}  {'DREAMED':<8} NAME/CWD")
+    now = datetime.now(timezone.utc)
+    for f, sess, sid, st, dreamed in rows:
+        created = sess["header"].get("timestamp", "")
+        age = "?"
+        try:
+            dt = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            days = (now - dt).days
+            age = f"{days}d" if days else "<1d"
+        except Exception:
+            pass
+        name = session_name(sess) or sess["header"].get("cwd", "")
+        shown = (name[:44] + "…") if len(name) > 45 else name
+        flag = "yes" if dreamed else "no"
+        print(f"{sid[:36]:<38} {age:>6} {st['messages']:>6} {st['est_tokens']:>7}  {flag:<8} {shown}")
+        live = file_age_note(f)
+        if live:
+            print(f"{'':<38} ⚠{live}")
+
+
+def cmd_extract(args):
+    ensure_store(args)
+    path = resolve_session(args, args.session)
+    sess = parse_session(path)
+    sid = session_id(sess)
+    st = session_stats(sess)
+    hdr = sess["header"]
+
+    ddir = store_path(args) / "sessions" / sid
+    ddir.mkdir(parents=True, exist_ok=True)
+    out = ddir / f"digest-{now_slug()}.md"
+
+    lines = [
+        f"# Dream digest — {sid}",
+        "",
+        f"- generated: {now_iso()}",
+        f"- session file: `{path}`",
+        f"- cwd: `{hdr.get('cwd', '?')}`",
+        f"- created: {hdr.get('timestamp', '?')}   last activity: {st['last_ts']}",
+        f"- name: {session_name(sess) or '(unnamed)'}",
+        f"- active branch: {st['entries']} entries, {st['messages']} messages, ~{st['est_tokens']} tokens",
+        f"- compactions: {len(st['compactions'])}",
+        "",
+        "## Tool usage",
+        "",
+    ]
+    if st["tool_calls"]:
+        for name, n in sorted(st["tool_calls"].items(), key=lambda kv: -kv[1]):
+            lines.append(f"- {name}: {n}")
+    else:
+        lines.append("- (none)")
+    lines += ["", "## Files touched", ""]
+    if st["files_touched"]:
+        for pth in sorted(st["files_touched"]):
+            lines.append(f"- `{pth}`")
+    else:
+        lines.append("- (none recorded)")
+    if st["compactions"]:
+        lines += ["", "## Existing compaction summaries", ""]
+        for i, s in enumerate(st["compactions"], 1):
+            lines.append(f"{i}. {truncate(s, 800)}")
+
+    lines += ["", "## Active branch transcript", ""]
+    for e in st_branch_trim(sess, args):
+        lines.append(render_entry(e, args))
+
+    lines += [
+        "",
+        "---",
+        "",
+        "## Consolidation worksheet (for the dreaming agent)",
+        "",
+        "Read the transcript above, then:",
+        "1. List durable facts worth keeping (decisions, preferences, gotchas, verified outcomes).",
+        "2. List what can be discarded (dead ends, transient state, huge outputs).",
+        "3. `dreamcastle remember --topic <T> --confidence <verified|asserted|uncertain> --source <session> --text \"...\"`",
+        "4. Optionally `dreamcastle trim <session> --apply` to drop stale tool results from context.",
+        "5. `dreamcastle mark-dreamed <session> --note \"...\"`",
+        "",
+        "Rules: never write a memory from another memory (trace to source material);",
+        "mark uncertain claims as `uncertain`; write memories that stand alone out of context.",
+        "",
+    ]
+    out.write_text("\n".join(lines))
+    print(f"digest written: {out}")
+    print(f"  branch: {st['messages']} messages, ~{st['est_tokens']} tokens, {len(st['tool_calls'])} tool types, {len(st['files_touched'])} files")
+
+
+def st_branch_trim(sess, args):
+    """Branch entries to render in digest, honoring --max-entries."""
+    branch = sess["branch"]
+    if args.max_entries and len(branch) > args.max_entries:
+        return branch[-args.max_entries:]
+    return branch
+
+
+def render_entry(e: dict, args) -> str:
+    etype = e.get("type")
+    ts = e.get("timestamp", "")
+    if etype == "compaction":
+        return f"### [compaction @ {ts}]\n> {truncate(e.get('summary', ''), 600)}\n"
+    if etype == "branch_summary":
+        return f"### [branch summary @ {ts}]\n> {truncate(e.get('summary', ''), 600)}\n"
+    if etype != "message":
+        return f"### [{etype} @ {ts}]\n"
+    msg = e.get("message", {})
+    role = msg.get("role", "?")
+    text = block_text(msg.get("content"))
+    limit = {"user": 2000, "assistant": 1000, "toolResult": 300, "custom_message": 800}.get(role, 400)
+    head = f"### [{role} @ {ts}]"
+    extra = ""
+    if role == "toolResult":
+        extra = f" (tool: {msg.get('toolName', '?')}, error={msg.get('isError', False)})"
+    if role == "system":
+        return f"{head} (system prompt — omitted from digest)\n"
+    return f"{head}{extra}\n{truncate(text, limit)}\n"
+
+
+def cmd_trim(args):
+    ensure_store(args)
+    path = resolve_session(args, args.session)
+    sess = parse_session(path)
+    sid = session_id(sess)
+    branch = sess["branch"]
+
+    # ids already edited away by a previous context_edit
+    already = {e.get("targetId") for e in branch if e.get("type") == "context_edit"}
+
+    tool_results = [
+        (i, e) for i, e in enumerate(branch)
+        if e.get("type") == "message" and e.get("message", {}).get("role") == "toolResult"
+    ]
+    keep = args.keep if args.keep is not None else load_config(args).get("trimDefaults", {}).get("keepRecent", 10)
+    min_chars = args.min_chars if args.min_chars is not None else load_config(args).get("trimDefaults", {}).get("minChars", 1200)
+
+    candidates = []
+    for idx, (pos, e) in enumerate(tool_results):
+        if idx >= len(tool_results) - keep:
+            continue  # keep recent tail
+        if e.get("id") in already:
+            continue
+        text = block_text(e.get("message", {}).get("content"))
+        if len(text) < min_chars:
+            continue
+        candidates.append((pos, e, len(text)))
+
+    print(f"session {sid}: {len(tool_results)} tool results on active branch; keep-recent={keep}, min-chars={min_chars}")
+    if not candidates:
+        print("nothing to trim")
+        return
+
+    total = sum(c[2] for c in candidates)
+    print(f"candidates: {len(candidates)} entries, {total} chars (~{total // 4} tokens):")
+    for pos, e, n in candidates:
+        msg = e.get("message", {})
+        print(f"  - [{e.get('id')}] pos {pos} tool={msg.get('toolName','?')} {n} chars @ {e.get('timestamp','')}")
+
+    if not args.apply:
+        print("\ndry run — re-run with --apply to append context_edit entries (history is never modified)")
+        return
+
+    leaf = sess["leaf_id"]
+    if not leaf:
+        die("cannot determine leaf entry; refusing to trim")
+    parent = leaf
+    appended = 0
+    with path.open("a", encoding="utf-8") as f:
+        # ensure trailing newline before appending
+        try:
+            with path.open("rb") as rb:
+                rb.seek(-1, 2)
+                if rb.read(1) != b"\n":
+                    f.write("\n")
+        except OSError:
+            pass
+        for pos, e, n in candidates:
+            eid = secrets.token_hex(4)
+            entry = {
+                "type": "context_edit",
+                "id": eid,
+                "parentId": parent,
+                "timestamp": now_iso(),
+                "targetId": e.get("id"),
+                "replacement": None,
+            }
+            f.write(json.dumps(entry) + "\n")
+            parent = eid
+            appended += 1
+
+    tdir = store_path(args) / "sessions" / sid
+    tdir.mkdir(parents=True, exist_ok=True)
+    with (tdir / "trims.jsonl").open("a") as f:
+        f.write(json.dumps({
+            "at": now_iso(), "session": str(path), "leafBefore": leaf,
+            "trimmed": [{"id": e.get("id"), "chars": n} for _, e, n in candidates],
+        }) + "\n")
+    print(f"applied {appended} context_edit entries (append-only; original history untouched)")
+
+
+def cmd_remember(args):
+    ensure_store(args)
+    if args.confidence not in CONFIDENCES:
+        die(f"--confidence must be one of {CONFIDENCES}")
+    mdir = store_path(args) / "memories"
+    mdir.mkdir(parents=True, exist_ok=True)
+    topic_file = mdir / f"{slugify(args.topic)}.md"
+    src = args.source or "(no source given)"
+    entry = (
+        f"\n## {now_iso()} | {args.confidence} | src: {src}\n"
+        f"{args.text.strip()}\n"
+    )
+    if not topic_file.exists():
+        topic_file.write_text(
+            f"# {args.topic}\n\n_Durable memories. One `##` section per memory; "
+            f"never write a memory from another memory — trace to source material._\n"
+        )
+    with topic_file.open("a") as f:
+        f.write(entry)
+    print(f"remembered in {topic_file}")
+
+
+def cmd_recall(args):
+    ensure_store(args)
+    mdir = store_path(args) / "memories"
+    if not mdir.is_dir():
+        print("no memories yet")
+        return
+    q = args.query.lower()
+    hits = 0
+    for mf in sorted(mdir.glob("*.md")):
+        heading = ""
+        for lineno, line in enumerate(mf.read_text().splitlines(), 1):
+            if line.startswith("## "):
+                heading = line
+            if q in line.lower():
+                hits += 1
+                print(f"{mf.name}:{lineno}: {heading}")
+                print(f"    {line.strip()[:200]}")
+    if not hits:
+        print(f"no memories matching '{args.query}'")
+
+
+def cmd_verify(args):
+    ensure_store(args)
+    mdir = store_path(args) / "memories"
+    if not mdir.is_dir():
+        print("no memories yet")
+        return
+    path_re = re.compile(r"(?<![\w`])(~?/[\w./\-]+|\.{1,2}/[\w./\-]+)")
+    stale = 0
+    checked = 0
+    for mf in sorted(mdir.glob("*.md")):
+        for lineno, line in enumerate(mf.read_text().splitlines(), 1):
+            for m in path_re.finditer(line):
+                token = m.group(1)
+                checked += 1
+                p = Path(token).expanduser()
+                if not p.exists():
+                    stale += 1
+                    print(f"STALE  {mf.name}:{lineno}: {token}")
+    # sources: check remembered session files still exist
+    sd = session_dir_for(args)
+    for mf in sorted(mdir.glob("*.md")):
+        for lineno, line in enumerate(mf.read_text().splitlines(), 1):
+            m = re.search(r"src: (.+)$", line)
+            if m:
+                ref = m.group(1).strip()
+                if ref.startswith("/") and not Path(ref).exists():
+                    stale += 1
+                    print(f"STALE-SRC {mf.name}:{lineno}: {ref}")
+    print(f"verified {checked} path references, {stale} stale" if checked else f"no path references found ({stale} stale sources)")
+    if stale:
+        print("fix stale memories with `dreamcastle remember` corrections or edit the memory files directly")
+
+
+def cmd_mark_dreamed(args):
+    ensure_store(args)
+    path = resolve_session(args, args.session)
+    sid = session_id(parse_session(path))
+    ddir = store_path(args) / "sessions" / sid
+    ddir.mkdir(parents=True, exist_ok=True)
+    (ddir / "dream.json").write_text(json.dumps({
+        "dreamedAt": now_iso(),
+        "session": str(path),
+        "note": args.note or "",
+    }, indent=2) + "\n")
+    print(f"marked {sid} as dreamed at {now_iso()}")
+
+
+def cmd_status(args):
+    ensure_store(args)
+    s = store_path(args)
+    mdir = s / "memories"
+    sdir = s / "sessions"
+    memories = sorted(mdir.glob("*.md")) if mdir.is_dir() else []
+    size = sum(m.stat().st_size for m in memories)
+    print(f"store:        {s}")
+    print(f"memories:     {len(memories)} topics, {size // 1024} KB")
+    for m in memories:
+        n = sum(1 for line in m.read_text().splitlines() if line.startswith("## "))
+        print(f"  - {m.stem}: {n} memories")
+    dreamed = sorted(sdir.glob("*/dream.json")) if sdir.is_dir() else []
+    print(f"dreamed:      {len(dreamed)} sessions")
+    for d in dreamed:
+        try:
+            info = json.loads(d.read_text())
+            print(f"  - {d.parent.name}: {info.get('dreamedAt','')} {info.get('note','')}")
+        except Exception:
+            pass
+    trims = sorted(sdir.glob("*/trims.jsonl"))
+    if trims:
+        n = sum(sum(1 for _ in t.open()) for t in trims)
+        print(f"trim events:  {n}")
+
+
+def cmd_next(args):
+    s = store_path(args)
+    if not (s / CONFIG_NAME).exists():
+        print("no store yet → run: dreamcastle init")
+        return
+    sd = session_dir_for(args)
+    files = find_sessions(sd)
+    pending = []
+    for f in files:
+        try:
+            sess = parse_session(f)
+        except Exception:
+            continue
+        sid = session_id(sess)
+        if not (s / "sessions" / sid / "dream.json").exists():
+            pending.append((sess["header"].get("timestamp", ""), sid, f))
+    if pending:
+        pending.sort()
+        print(f"{len(pending)} session(s) not yet dreamed. Oldest first:")
+        for ts, sid, f in pending[:5]:
+            print(f"  - {sid} ({ts}) {f}")
+        print(f"\nnext: dreamcastle extract {pending[0][1]}   (then read the digest and consolidate)")
+        return
+    stale_mem = False  # quick heuristic: any 'uncertain' memories older than 30d worth re-check?
+    print("all known sessions dreamed. Castle is tidy.")
+    print("periodically run: dreamcastle verify   and   dreamcastle recall <topic>")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="dreamcastle",
+        description="Memory consolidation ('dreaming') for AI coding agents. See AGENTS.md.",
+    )
+    ap.add_argument("--store", help=f"castle store path (default: {DEFAULT_STORE})")
+    ap.add_argument("--session-dir", help="override session source directory")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init", help="create the castle store")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_init)
+
+    p = sub.add_parser("scan", help="list sessions with stats and dream status")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_scan)
+
+    p = sub.add_parser("extract", help="write a consolidation digest for a session")
+    p.add_argument("session", help="session path, id, or filename fragment")
+    p.add_argument("--max-entries", type=int, default=400, help="max branch entries to render (default 400)")
+    p.set_defaults(fn=cmd_extract)
+
+    p = sub.add_parser("trim", help="propose (or apply) context trims for a session")
+    p.add_argument("session")
+    p.add_argument("--keep", type=int, help="tool results to keep from the recent tail (default 10)")
+    p.add_argument("--min-chars", type=int, help="only trim tool results >= this many chars (default 1200)")
+    p.add_argument("--apply", action="store_true", help="append context_edit entries (append-only)")
+    p.set_defaults(fn=cmd_trim)
+
+    p = sub.add_parser("remember", help="append a durable memory with provenance")
+    p.add_argument("--topic", required=True)
+    p.add_argument("--text", required=True)
+    p.add_argument("--confidence", default="uncertain", choices=CONFIDENCES)
+    p.add_argument("--source", help="source session id/path this memory comes from")
+    p.set_defaults(fn=cmd_remember)
+
+    p = sub.add_parser("recall", help="search consolidated memories")
+    p.add_argument("query")
+    p.set_defaults(fn=cmd_recall)
+
+    p = sub.add_parser("verify", help="check memory path/source references for staleness")
+    p.set_defaults(fn=cmd_verify)
+
+    p = sub.add_parser("mark-dreamed", help="record that a session has been consolidated")
+    p.add_argument("session")
+    p.add_argument("--note")
+    p.set_defaults(fn=cmd_mark_dreamed)
+
+    p = sub.add_parser("status", help="store overview")
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("next", help="what should the agent do next?")
+    p.set_defaults(fn=cmd_next)
+
+    p = sub.add_parser("version", help="print version")
+    p.set_defaults(fn=lambda a: print(f"dreamcastle {VERSION}"))
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
