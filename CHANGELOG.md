@@ -6,6 +6,14 @@ follows semver.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
+### Added
+- `agent-timesheet` skill: generates a weekly timesheet `.xlsx` with zero
+  dependencies (stdlib zipfile + OOXML). Configurable rows/title/output,
+  live `=SUM()` total, self-validating output. Born from a real 2am
+  typo-riddled prompt that went through `agent-nap` first.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

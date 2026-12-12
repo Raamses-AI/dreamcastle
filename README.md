@@ -11,7 +11,7 @@
 > memories with provenance, discards noise, and trims stale context — safely,
 > append-only, locally.
 
-`v0.2.0` — early. Single-file Python CLI, zero dependencies.
+`v0.2.1` — early. Single-file Python CLI, zero dependencies.
 
 ---
 
@@ -99,6 +99,7 @@ format — portable across pi, Claude Code, and any compliant agent. Skills are
 | `agent-nap` | Clean enormous messy inputs into faithful versions — with an auditable receipt of everything removed |
 | `agent-dream` | The full session-consolidation loop |
 | `agent-consult` | Read-only castle queries with provenance intact |
+| `agent-timesheet` | Generate a weekly timesheet `.xlsx` (zero deps, live SUM totals) |
 
 Install (pi discovers `~/.agents/skills/`; other agents have their own dirs):
 

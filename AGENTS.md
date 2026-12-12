@@ -205,7 +205,8 @@ version should become a durable memory.
 
 **Skills** are portable recipes (Agent Skills format) that encode these
 workflows for any agent: `agent-remember`, `agent-nap`, `agent-dream`,
-`agent-consult`. See `skills/` in this repo; `dreamcastle skills` lists them.
+`agent-consult`, `agent-timesheet`. See `skills/` in this repo;
+`dreamcastle skills` lists them.
 If your agent supports skills, install them (`~/.agents/skills/` for pi) and
 invoke by name — they'll follow you across projects and platforms.
 

@@ -27,7 +27,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 DEFAULT_STORE = Path(os.environ.get("DREAMCASTLE_STORE", Path.home() / ".dreamcastle"))
 DEFAULT_SESSION_DIR = Path(
