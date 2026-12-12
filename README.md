@@ -109,6 +109,17 @@ mkdir -p ~/.agents/skills && cp -r /path/to/dreamcastle/skills/* ~/.agents/skill
 
 `dreamcastle skills` lists them from anywhere.
 
+## Case study: the 2am timesheet
+
+A real nap, end to end ([examples/nap-timesheet-story.md](examples/nap-timesheet-story.md)):
+a 290-character typo-riddled request ("tinesheet template in excek…") went
+through `agent-nap` → 195 characters of clean intent (~33% fewer tokens
+*before the LLM ever sees it*) → `agent-timesheet` consumed the clean prompt
+and produced a working `.xlsx` with live SUM totals. Naps parse before the
+model, so every downstream turn is cheaper — and the noise that causes
+hallucinations never enters the conversation. The raw input and a receipt of
+every removal stay in the castle: cleanup you can audit.
+
 ## Architecture
 
 ```

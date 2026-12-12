@@ -754,6 +754,11 @@ def nap_finish(args):
     print(clean)
     print(f"nap {args.nap_id}: {len(raw_text)} -> {len(clean)} chars; "
           f"receipt saved at {ndir / 'receipt.json'}", file=sys.stderr)
+    if raw_text:
+        in_tok, out_tok = len(raw_text) // 4, len(clean) // 4
+        pct = 100 * (1 - len(clean) / len(raw_text))
+        print(f"tokens ~{in_tok} -> ~{out_tok} ({pct:.0f}% smaller before the LLM sees it)",
+              file=sys.stderr)
 
 
 def nap_list(args):

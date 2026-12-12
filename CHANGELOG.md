@@ -6,6 +6,12 @@ follows semver.
 
 ## [Unreleased]
 
+### Added
+- `nap finish` now reports token estimates and the size reduction — the
+  pre-LLM savings — alongside the character count.
+- Case study: `examples/nap-timesheet-story.md` — the 2am timesheet nap,
+  end to end, with token math and audit trail; linked from the README.
+
 ## [0.2.1] - 2026-12-11
 
 ### Added
