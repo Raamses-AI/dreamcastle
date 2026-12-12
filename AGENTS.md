@@ -167,6 +167,10 @@ noise. Follow them strictly:
 | `recall <query>` | Search memories |
 | `verify` | Stale path/source check across memories |
 | `mark-dreamed <session> [--note "..."]` | Log that consolidation happened |
+| `nap prepare [--input F \|--stdin] [--title T]` | Preserve a huge messy input, get a nap id |
+| `nap finish <id> --receipt R [--clean F] [--topic T]` | Save clean output + receipt; optional memory |
+| `nap list` | Naps and their status |
+| `skills` | List bundled agent skills + install hint |
 | `status` | Store overview |
 | `version` | Version |
 
@@ -181,6 +185,29 @@ any agent can produce its own digest file in the same shape and use the rest
 of the CLI. To add a source, write an adapter that emits pi-like entries and
 point `--session-dir` at it, or extend `parse_session` in the script.
 See `docs/architecture.md` for the adapter interface.
+
+## 8. Naps & skills
+
+**Naps** are quick, auditable cleanup passes — for when you're handed an
+enormous messy prompt/context (typos, fluff, irrelevant data) and need a clean
+version to work from. Unlike dreams, naps are ephemeral by default and *you*
+do the cleaning:
+
+```bash
+dreamcastle nap prepare --title "user prompt" --input huge.txt   # raw preserved
+# ...clean it yourself: fix typos, drop fluff, PRESERVE every fact/constraint...
+dreamcastle nap finish <id> --receipt receipt.json --clean clean.txt
+```
+
+The receipt (`{removed: [], fixed: [], merged: [], notes}`) is **mandatory** —
+a nap without one is silent data loss. Add `--topic T` only if the cleaned
+version should become a durable memory.
+
+**Skills** are portable recipes (Agent Skills format) that encode these
+workflows for any agent: `agent-remember`, `agent-nap`, `agent-dream`,
+`agent-consult`. See `skills/` in this repo; `dreamcastle skills` lists them.
+If your agent supports skills, install them (`~/.agents/skills/` for pi) and
+invoke by name — they'll follow you across projects and platforms.
 
 ---
 

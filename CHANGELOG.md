@@ -6,6 +6,19 @@ follows semver.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+### Added
+- `nap prepare/finish/list`: auditable cleanup passes over huge messy inputs.
+  Raw input preserved; finish requires a receipt (`removed`/`fixed`/`merged`/
+  `notes`) — refused otherwise ("a nap without a receipt is silent data
+  loss"). Optional `--topic` promotes the clean version to a durable memory
+  with `src: nap:<id>` provenance.
+- Four portable Agent Skills in `skills/`: `agent-remember`, `agent-nap`,
+  `agent-dream`, `agent-consult`.
+- `dreamcastle skills` command: list bundled skills + install hint.
+- Tests for nap flow and skills listing (13 tests total).
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

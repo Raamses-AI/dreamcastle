@@ -27,7 +27,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 DEFAULT_STORE = Path(os.environ.get("DREAMCASTLE_STORE", Path.home() / ".dreamcastle"))
 DEFAULT_SESSION_DIR = Path(
@@ -535,25 +535,29 @@ def cmd_trim(args):
     print(f"applied {appended} context_edit entries (append-only; original history untouched)")
 
 
+def append_memory(mdir: Path, topic: str, text: str, confidence: str, source: str) -> Path:
+    mdir.mkdir(parents=True, exist_ok=True)
+    topic_file = mdir / f"{slugify(topic)}.md"
+    if not topic_file.exists():
+        topic_file.write_text(
+            f"# {topic}\n\n_Durable memories. One `##` section per memory; "
+            f"never write a memory from another memory — trace to source material._\n"
+        )
+    entry = (
+        f"\n## {now_iso()} | {confidence} | src: {source or '(no source given)'}\n"
+        f"{text.strip()}\n"
+    )
+    with topic_file.open("a") as f:
+        f.write(entry)
+    return topic_file
+
+
 def cmd_remember(args):
     ensure_store(args)
     if args.confidence not in CONFIDENCES:
         die(f"--confidence must be one of {CONFIDENCES}")
-    mdir = store_path(args) / "memories"
-    mdir.mkdir(parents=True, exist_ok=True)
-    topic_file = mdir / f"{slugify(args.topic)}.md"
-    src = args.source or "(no source given)"
-    entry = (
-        f"\n## {now_iso()} | {args.confidence} | src: {src}\n"
-        f"{args.text.strip()}\n"
-    )
-    if not topic_file.exists():
-        topic_file.write_text(
-            f"# {args.topic}\n\n_Durable memories. One `##` section per memory; "
-            f"never write a memory from another memory — trace to source material._\n"
-        )
-    with topic_file.open("a") as f:
-        f.write(entry)
+    topic_file = append_memory(store_path(args) / "memories", args.topic,
+                               args.text, args.confidence, args.source)
     print(f"remembered in {topic_file}")
 
 
@@ -679,6 +683,111 @@ def cmd_next(args):
     print("periodically run: dreamcastle verify   and   dreamcastle recall <topic>")
 
 
+# --------------------------------------------------------------------------
+# naps: quick, auditable cleanup passes over huge messy inputs
+# --------------------------------------------------------------------------
+
+def cmd_nap(args):
+    ensure_store(args)
+    if args.nap_action == "prepare":
+        return nap_prepare(args)
+    if args.nap_action == "finish":
+        return nap_finish(args)
+    if args.nap_action == "list":
+        return nap_list(args)
+
+
+def nap_prepare(args):
+    raw = Path(args.input).read_text() if args.input else sys.stdin.read()
+    if not raw.strip():
+        die("empty input — pipe text or pass --input FILE")
+    nid = secrets.token_hex(4)
+    ndir = store_path(args) / "naps" / nid
+    ndir.mkdir(parents=True, exist_ok=True)
+    (ndir / "raw.md").write_text(raw)
+    (ndir / "nap.json").write_text(json.dumps({
+        "id": nid, "preparedAt": now_iso(), "title": args.title or "",
+        "inputChars": len(raw), "status": "prepared",
+    }, indent=2) + "\n")
+    print(f"nap {nid} prepared: {len(raw)} chars preserved at {ndir / 'raw.md'}")
+    print("clean the input yourself (you are the reasoner), then finish with a receipt:")
+    print(f"  dreamcastle nap finish {nid} --receipt receipt.json [--clean FILE | --stdin] [--topic T]")
+
+
+def nap_finish(args):
+    ndir = store_path(args) / "naps" / args.nap_id
+    raw_path = ndir / "raw.md"
+    if not raw_path.exists():
+        die(f"no such nap: {args.nap_id}")
+    try:
+        receipt = json.loads(Path(args.receipt).read_text())
+    except (OSError, json.JSONDecodeError) as ex:
+        die(f"receipt unreadable: {ex}")
+    if not isinstance(receipt, dict):
+        die("receipt must be a JSON object")
+    for key in ("removed", "fixed"):
+        if key in receipt and not isinstance(receipt[key], list):
+            die(f"receipt.{key} must be a list")
+    if "removed" not in receipt and "fixed" not in receipt:
+        die("receipt needs at least one of 'removed'/'fixed' — a nap without a receipt is silent data loss")
+    clean = Path(args.clean).read_text() if args.clean else sys.stdin.read()
+    if not clean.strip():
+        die("empty clean output")
+    raw_text = raw_path.read_text()
+    (ndir / "clean.md").write_text(clean)
+    receipt["napId"] = args.nap_id
+    receipt["finishedAt"] = now_iso()
+    receipt["inputChars"] = len(raw_text)
+    receipt["outputChars"] = len(clean)
+    (ndir / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    meta_path = ndir / "nap.json"
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text())
+        meta["status"] = "finished"
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+    if args.topic:
+        if args.confidence not in CONFIDENCES:
+            die(f"--confidence must be one of {CONFIDENCES}")
+        topic_file = append_memory(store_path(args) / "memories", args.topic, clean,
+                                   args.confidence, f"nap:{args.nap_id}")
+        print(f"clean version also remembered in {topic_file}", file=sys.stderr)
+    print(clean)
+    print(f"nap {args.nap_id}: {len(raw_text)} -> {len(clean)} chars; "
+          f"receipt saved at {ndir / 'receipt.json'}", file=sys.stderr)
+
+
+def nap_list(args):
+    ndir = store_path(args) / "naps"
+    if not ndir.is_dir():
+        print("no naps yet")
+        return
+    for d in sorted(ndir.iterdir()):
+        meta = d / "nap.json"
+        if not meta.exists():
+            continue
+        m = json.loads(meta.read_text())
+        print(f"{m.get('id','?'):<10} {m.get('status','?'):<9} {m.get('preparedAt','')} "
+              f"{m.get('inputChars','?')} chars  {m.get('title','')}")
+
+
+def cmd_skills(args):
+    repo = Path(__file__).resolve().parent
+    sdir = repo / "skills"
+    if not sdir.is_dir():
+        die(f"no bundled skills next to {Path(__file__).name}")
+    for skill_md in sorted(sdir.glob("*/SKILL.md")):
+        text = skill_md.read_text()
+        m = re.match(r"^---\n(.*?)\n---", text, re.S)
+        fm = m.group(1) if m else ""
+        name = re.search(r"^name:\s*(.+)$", fm, re.M)
+        desc = re.search(r"^description:\s*(.+)$", fm, re.M)
+        print(f"{name.group(1).strip() if name else skill_md.parent.name}")
+        print(f"  {desc.group(1).strip()[:120] if desc else '(no description)'}")
+        print(f"  {skill_md.parent}")
+    print("\ninstall for pi (and other Agent Skills agents):")
+    print(f"  mkdir -p ~/.agents/skills && cp -r {sdir}/* ~/.agents/skills/")
+
+
 def main():
     ap = argparse.ArgumentParser(
         prog="dreamcastle",
@@ -732,6 +841,23 @@ def main():
 
     p = sub.add_parser("next", help="what should the agent do next?")
     p.set_defaults(fn=cmd_next)
+
+    p = sub.add_parser("nap", help="auditable cleanup pass over a huge messy input")
+    nap_sub = p.add_subparsers(dest="nap_action", required=True)
+    pn = nap_sub.add_parser("prepare", help="preserve raw input, get a nap id")
+    pn.add_argument("--input", help="input file (default: stdin)")
+    pn.add_argument("--title", help="short title for the nap")
+    pn = nap_sub.add_parser("finish", help="save clean output + receipt; optional --topic memory")
+    pn.add_argument("nap_id")
+    pn.add_argument("--receipt", required=True, help="JSON receipt: {removed:[], fixed:[], merged:[], notes}")
+    pn.add_argument("--clean", help="clean output file (default: stdin)")
+    pn.add_argument("--topic", help="also save the clean version as a durable memory under this topic")
+    pn.add_argument("--confidence", default="asserted", choices=CONFIDENCES)
+    pn = nap_sub.add_parser("list", help="list naps and their status")
+    p.set_defaults(fn=cmd_nap)
+
+    p = sub.add_parser("skills", help="list bundled agent skills and install hint")
+    p.set_defaults(fn=cmd_skills)
 
     p = sub.add_parser("version", help="print version")
     p.set_defaults(fn=lambda a: print(f"dreamcastle {VERSION}"))

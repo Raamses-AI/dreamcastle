@@ -11,7 +11,7 @@
 > memories with provenance, discards noise, and trims stale context — safely,
 > append-only, locally.
 
-`v0.1.0` — early. Single-file Python CLI, zero dependencies.
+`v0.2.0` — early. Single-file Python CLI, zero dependencies.
 
 ---
 
@@ -87,6 +87,27 @@ A dream is bounded by a **budget** (tokens/time) so dreaming never eats the
 whole window. `dreamcastle next` makes short dreams cheap: pick up where the
 last one stopped.
 
+## Skills (portable agent recipes)
+
+dreamcastle ships four skills in the [Agent Skills](https://agentskills.io)
+format — portable across pi, Claude Code, and any compliant agent. Skills are
+*recipes*; the CLI/MCP tools are *hands*:
+
+| Skill | What it does |
+|---|---|
+| `agent-remember` | Write memories the right way: provenance, confidence tags, merge-first |
+| `agent-nap` | Clean enormous messy inputs into faithful versions — with an auditable receipt of everything removed |
+| `agent-dream` | The full session-consolidation loop |
+| `agent-consult` | Read-only castle queries with provenance intact |
+
+Install (pi discovers `~/.agents/skills/`; other agents have their own dirs):
+
+```bash
+mkdir -p ~/.agents/skills && cp -r /path/to/dreamcastle/skills/* ~/.agents/skills/
+```
+
+`dreamcastle skills` lists them from anywhere.
+
 ## Architecture
 
 ```
@@ -133,18 +154,18 @@ Docs: [architecture](docs/architecture.md) · [memory model](docs/memory-model.m
 
 ## Roadmap
 
-- **v0.2 — dream journal & budgets.** Every dream writes a narrative log
-  (kept/merged/discarded and why); `--budget` caps a dream's work; optional
-  `git init` in the store so memories are versioned ("commit your dreams").
-- **v0.3 — forgetting curve & audit.** Memories track recall; unrecalled ones
-  age toward archive. `audit` samples memories, re-verifies against sources,
-  and flags contradictions between topics.
-- **v0.4 — multi-agent & privacy.** Namespaced castles per agent with locking
-  (two agents can't dream the same session); `scrub` redacts secrets/PII
-  picked up from tool output before a store is shared.
-- **v0.5 — more sources & MCP.** Adapters for other agent session formats;
-  an MCP server exposing `recall`/`remember` so any MCP agent can use the
-  castle.
+- **v0.2 — naps & portable skills. ✅ released** — `nap prepare/finish`
+  (auditable cleanup passes with mandatory receipts) and the four Agent
+  Skills above.
+- **v0.3 — MCP server & dream journal.** `dreamcastle mcp` (stdio) exposing
+  the primitives + nap as tools for any MCP agent; narrative dream logs;
+  `--budget` caps for dreams.
+- **v0.4 — git-backed store & forgetting curve.** Versioned memories
+  ("commit your dreams"); recall tracking; `audit` for contradictions and
+  stale re-verification.
+- **v0.5 — multi-agent & privacy.** Namespaced castles + locking (two agents
+  can't dream the same session); `scrub` redacts secrets/PII from tool output;
+  session adapters (codex, claude code).
 - **v1.0 — stable memory format** + migration tooling.
 
 ## Development

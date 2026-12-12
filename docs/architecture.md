@@ -88,12 +88,37 @@ below the size threshold, anything already edited.
 │   ├── digest-<ts>.md          extract outputs
 │   ├── dream.json              mark-dreamed record
 │   └── trims.jsonl             trim operation log
+├── naps/<nap-id>/
+│   ├── raw.md                  preserved original input
+│   ├── clean.md                cleaned output
+│   ├── receipt.json            what was removed/fixed/merged (mandatory)
+│   └── nap.json                nap metadata + status
 └── logs/                       reserved
 ```
 
 Session ids come from the session header (fallback: filename stem). Store
 contents are never rewritten by the CLI except `config.json` under `init
 --force`.
+
+## Naps
+
+A nap is a quick, auditable cleanup pass over a huge messy input (prompt,
+pasted context, log chunk) — the "power nap" between deep dreams. The CLI
+never touches the content; the agent does the cleaning. `nap prepare`
+preserves the raw input verbatim; the agent cleans it and submits a **receipt**
+(JSON listing removed/fixed/merged items); `nap finish` stores clean output +
+receipt and prints the clean text. A receipt without `removed`/`fixed` content
+is refused — a nap without one is silent data loss. Naps are ephemeral unless
+`--topic` promotes the clean version into memory (with `src: nap:<id>`).
+
+## Skills layer
+
+`skills/` holds portable recipes in the Agent Skills format (SKILL.md +
+frontmatter): `agent-remember`, `agent-nap`, `agent-dream`, `agent-consult`.
+Skills are documentation-as-procedure — they tell any compliant agent (pi,
+Claude Code, …) how to orchestrate the CLI tools. The planned MCP server
+(v0.3) will expose the same primitives as tools; skills remain the recipe
+layer on top.
 
 ## Concurrency & multi-agent (planned)
 
